@@ -54,6 +54,5 @@ jobs:
           node-version: lts/*
           registry-url: https://registry.npmjs.org
       - run: bun install --frozen-lockfile
-      - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # npm trusts this workflow by name, so there is no token to pass.
+      - run: npm publish --access public
