@@ -35,12 +35,12 @@
 				{
 					"type": "docs",
 					"section": "Documentation",
-					"hidden": false
+					"hidden": true
 				},
 				{
 					"type": "refactor",
 					"section": "Code Refactoring",
-					"hidden": false
+					"hidden": true
 				},
 				{
 					"type": "style",
@@ -50,22 +50,22 @@
 				{
 					"type": "chore",
 					"section": "Miscellaneous",
-					"hidden": false
+					"hidden": true
 				},
 				{
 					"type": "test",
 					"section": "Tests",
-					"hidden": false
+					"hidden": true
 				},
 				{
 					"type": "build",
 					"section": "Build System",
-					"hidden": false
+					"hidden": true
 				},
 				{
 					"type": "ci",
 					"section": "Continuous Integration",
-					"hidden": false
+					"hidden": true
 				}
 			],
 			"initial-version": "0.1.0"
