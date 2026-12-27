@@ -2,43 +2,28 @@ name: Release
 
 on:
   push:
-    branches: [master]
+    tags: ["v*"]
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+    inputs:
+      tag:
+        description: Existing tag to publish again
+        required: true
 
 permissions: {}
 
 jobs:
-  release-please:
-    name: Release Please
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-      pull-requests: write
-    outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-    steps:
-      - id: release
-        uses: googleapis/release-please-action@v5
-        with:
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
-
   verify:
     name: Verify
-    needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.tag || github.ref }}
 
+  # npm trusts this workflow by file name, so there is no token to pass.
   publish:
     name: Publish to npm
-    needs: [release-please, verify]
-    if: needs.release-please.outputs.release_created == 'true'
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -47,12 +32,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v6
         with:
           node-version: lts/*
           registry-url: https://registry.npmjs.org
+      - name: Check that the tag matches package.json
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: test "$TAG" = "v$(jq -r .version package.json)"
       - run: bun install --frozen-lockfile
-      # npm trusts this workflow by name, so there is no token to pass.
       - run: npm publish --access public
