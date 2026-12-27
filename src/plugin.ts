@@ -1,5 +1,5 @@
 import type { Logger, Plugin, PreviewServer, ViteDevServer } from "vite";
-import { createAccess, NAME, type Reach } from "./access.ts";
+import { createAccess, NAME, type Reach, urlHost } from "./access.ts";
 import type { TailnetOptions } from "./options.ts";
 import type { Target } from "./relay.ts";
 import { allowedHosts, type Source, type Tailnet } from "./tailscale.ts";
@@ -7,19 +7,35 @@ import { allowedHosts, type Source, type Tailnet } from "./tailscale.ts";
 type AnyServer = ViteDevServer | PreviewServer;
 
 /** The server's own URL moved to the tailnet, so the base path carries over. */
-function tailnetUrl(server: AnyServer, reach: Reach): string {
+function tailnetUrl(
+	server: AnyServer,
+	{ protocol, port }: Reach,
+	host: string,
+): string {
 	const own = server.resolvedUrls?.local[0] ?? server.resolvedUrls?.network[0];
 	const url = new URL(own ?? "http://localhost/");
-	url.protocol = reach.protocol;
-	url.hostname = reach.host;
-	url.port = String(reach.port);
+	url.protocol = protocol;
+	url.hostname = host;
+	url.port = String(port);
 	return url.href;
 }
 
+/** Lists the tailnet URL, in place of the bare address when Vite lists that already. */
 function addUrl(server: AnyServer, reach: Reach): string {
-	const url = tailnetUrl(server, reach);
-	const network = server.resolvedUrls?.network;
-	if (network && !network.includes(url)) network.push(url);
+	const url = tailnetUrl(server, reach, reach.host);
+	const urls = server.resolvedUrls;
+	if (!urls || urls.network.includes(url)) return url;
+
+	const bare = reach.addresses.map((address) =>
+		tailnetUrl(server, reach, urlHost(address)),
+	);
+	const listed = urls.network.findIndex((entry) => bare.includes(entry));
+	if (listed === -1) {
+		urls.network.push(url);
+		urls.networkInterfaceNames?.push(reach.interfaceName);
+	} else {
+		urls.network[listed] = url;
+	}
 	return url;
 }
 

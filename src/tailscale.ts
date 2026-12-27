@@ -28,6 +28,8 @@ export interface Source {
 	find(): Promise<Tailnet>;
 	/** Tailscale addresses on this machine's interfaces, cheap enough to poll. */
 	present(): string[];
+	/** The interface an address is on, as Vite labels its URLs. */
+	interfaceName(address: string): string | undefined;
 	certificate(dnsName: string): Promise<Credentials>;
 	pollMs: number;
 }
@@ -95,6 +97,12 @@ function present(): string[] {
 		.filter(isTailscaleAddress);
 }
 
+function interfaceName(address: string): string | undefined {
+	return Object.entries(networkInterfaces()).find(([, entries]) =>
+		entries?.some((entry) => entry.address === address),
+	)?.[0];
+}
+
 async function find(): Promise<Tailnet> {
 	try {
 		const status = await cli(
@@ -131,6 +139,7 @@ async function certificate(dnsName: string): Promise<Credentials> {
 export const tailscale: Source = {
 	find,
 	present,
+	interfaceName,
 	certificate,
 	pollMs: POLL_MS,
 };

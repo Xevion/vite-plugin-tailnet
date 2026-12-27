@@ -1,5 +1,6 @@
 import { rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { stripVTControlCharacters } from "node:util";
 import * as vite8 from "vite";
 import {
 	afterAll,
@@ -229,6 +230,33 @@ describe("options", () => {
 			`http://${DNS_NAME}:${port}/`,
 		);
 		expect(output()).not.toContain("EADDRINUSE");
+	});
+});
+
+describe("Vite's printed URLs", () => {
+	/** The Network lines, without colour or padding. */
+	const network = (output: string) =>
+		stripVTControlCharacters(output)
+			.split("\n")
+			.filter((line) => line.includes("Network:"))
+			.map((line) => line.replace(/^.*Network:\s*/, "").replace(/\s+/g, " "));
+
+	test("show the tailnet instead of the --host hint", async () => {
+		const { server, port, output } = await dev({ server: { host: undefined } });
+		server.printUrls();
+		expect(network(output())).toEqual([
+			`http://${DNS_NAME}:${port}/ tailscale0`,
+		]);
+	});
+
+	test("show the name in place of the address Vite listed", async () => {
+		const { server, port, output } = await dev({
+			server: { host: TAILNET_IP },
+		});
+		server.printUrls();
+		expect(network(output())).toEqual([
+			expect.stringContaining(`http://${DNS_NAME}:${port}/`),
+		]);
 	});
 });
 

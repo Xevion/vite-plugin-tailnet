@@ -23,6 +23,8 @@ export interface Reach {
 	protocol: "http:" | "https:";
 	host: string;
 	port: number;
+	addresses: string[];
+	interfaceName?: string;
 }
 
 export interface Access {
@@ -39,10 +41,13 @@ function httpsOptions({ https }: TailnetOptions): HttpsOptions | undefined {
 	return https === true ? {} : https;
 }
 
+export function urlHost(address: string): string {
+	return isIPv6(address) ? `[${address}]` : address;
+}
+
 function displayHost({ dnsName, magicDns, addresses }: Tailnet): string {
 	if (magicDns && dnsName) return dnsName;
-	const address = addresses[0] ?? "";
-	return isIPv6(address) ? `[${address}]` : address;
+	return urlHost(addresses[0] ?? "");
 }
 
 async function chooseMode(
@@ -98,11 +103,18 @@ export function createAccess(context: {
 	}
 
 	function reach(port: number): Reach {
-		if (mode?.kind === "https") {
-			return { protocol: "https:", host: mode.host, port };
-		}
-		const protocol = targetIsTls ? "https:" : "http:";
-		return { protocol, host: displayHost(tailnet), port };
+		const { addresses } = tailnet;
+		const interfaceName = addresses
+			.map((address) => source.interfaceName(address))
+			.find(Boolean);
+		const secure = targetIsTls || mode?.kind === "https";
+		return {
+			protocol: secure ? "https:" : "http:",
+			host: mode?.kind === "https" ? mode.host : displayHost(tailnet),
+			port,
+			addresses,
+			interfaceName,
+		};
 	}
 
 	function handler(port: number): Handler {

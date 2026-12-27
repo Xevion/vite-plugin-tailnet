@@ -35,6 +35,7 @@ export function fakeSource(
 		present() {
 			return this.tailnet.addresses;
 		},
+		interfaceName: () => "tailscale0",
 		certificate,
 		pollMs: 20,
 	};
