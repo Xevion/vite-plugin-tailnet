@@ -294,11 +294,25 @@ describe("without a certificate", () => {
 	});
 });
 
-test("HTTPS is ended in front of a server that speaks TLS itself", async () => {
-	const { port } = await dev({
-		source: fakeSource(up, async () => credentials),
-		options: { https: true },
-		server: { https: credentials },
+describe("when Vite speaks TLS itself", () => {
+	const source = () => fakeSource(up, async () => credentials);
+	const server = () => ({ https: credentials });
+
+	test("its own HTTPS reaches the tailnet", async () => {
+		const { port } = await dev({ source: source(), server: server() });
+		expect((await get(port, { tls: true })).status).toBe(200);
 	});
-	expect((await get(port, { tls: true })).status).toBe(200);
+
+	test("the tailnet's certificate goes in front of it", async () => {
+		const options = { https: true };
+		const { port } = await dev({ source: source(), options, server: server() });
+		expect((await get(port, { tls: true })).status).toBe(200);
+		expect((await upgrade(port, true)).status).toBe(101);
+	});
+
+	test("plain HTTP can still be served", async () => {
+		const options = { https: { http: "serve" } } as const;
+		const { port } = await dev({ source: source(), options, server: server() });
+		expect((await get(port)).status).toBe(200);
+	});
 });

@@ -14,7 +14,7 @@ import type { Credentials, HttpsOptions } from "./options.ts";
 export interface Target {
 	readonly listening: boolean;
 	address(): AddressInfo | string | null;
-	emit(event: "connection" | "secureConnection", socket: Socket): boolean;
+	emit(event: string, ...args: unknown[]): boolean;
 	once(event: "close", listener: () => void): unknown;
 }
 
@@ -46,6 +46,17 @@ export async function relay(
 	if (!target.listening) listener.close();
 }
 
+/** Hands `target` sockets whose TLS, if any, has already ended. */
+function deliverTo(target: Target, targetIsTls: boolean): Handler {
+	if (!targetIsTls) return (socket) => target.emit("connection", socket);
+
+	// A TLS server expects a handshake on its sockets, so it is given requests instead.
+	const front = createHttpServer((...args) => target.emit("request", ...args));
+	front.on("upgrade", (...args) => target.emit("upgrade", ...args));
+	target.once("close", () => front.closeAllConnections());
+	return (socket) => front.emit("connection", socket);
+}
+
 /** Ends TLS in front of `target`, and answers plain HTTP on the same port as `http` says. */
 export function terminateTls(
 	target: Target,
@@ -54,14 +65,14 @@ export function terminateTls(
 		/** The name and port the certificate is for. */
 		authority: string;
 		http: NonNullable<HttpsOptions["http"]>;
-		/** Whether `target` speaks TLS itself, and so takes sockets past the handshake. */
+		/** Whether `target` speaks TLS itself. */
 		targetIsTls: boolean;
 	},
 ): Handler {
-	const event = options.targetIsTls ? "secureConnection" : "connection";
+	const deliver = deliverTo(target, options.targetIsTls);
 	const tls = createTlsServer(
 		{ ...options.credentials, ALPNProtocols: ["http/1.1"] },
-		(socket) => target.emit(event, socket),
+		deliver,
 	);
 	const redirect = createHttpServer((request, response) => {
 		const location = `https://${options.authority}${request.url ?? "/"}`;
@@ -70,7 +81,7 @@ export function terminateTls(
 
 	const plain: Record<typeof options.http, Handler> = {
 		redirect: (socket) => redirect.emit("connection", socket),
-		serve: (socket) => target.emit("connection", socket),
+		serve: deliver,
 		refuse: (socket) => socket.destroy(),
 	};
 
