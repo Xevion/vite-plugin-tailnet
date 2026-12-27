@@ -25,6 +25,8 @@ export interface Reach {
 	port: number;
 	addresses: string[];
 	interfaceName?: string;
+	/** The plain HTTP way in by the machine's short name, where there is one. */
+	short?: { host: string; redirects: boolean };
 }
 
 export interface Access {
@@ -102,6 +104,17 @@ export function createAccess(context: {
 		mode = await chooseMode(https, tailnet, source, logger);
 	}
 
+	function shortName(): Reach["short"] {
+		const host = tailnet.machine;
+		if (!tailnet.magicDns) return undefined;
+		if (mode?.kind !== "https") {
+			return targetIsTls ? undefined : { host, redirects: false };
+		}
+		const plain = https?.http ?? "redirect";
+		if (plain === "refuse") return undefined;
+		return { host, redirects: plain === "redirect" };
+	}
+
 	function reach(port: number): Reach {
 		const { addresses } = tailnet;
 		const interfaceName = addresses
@@ -114,6 +127,7 @@ export function createAccess(context: {
 			port,
 			addresses,
 			interfaceName,
+			short: shortName(),
 		};
 	}
 

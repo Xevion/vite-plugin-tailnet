@@ -115,6 +115,7 @@ describe.each(versions)("vite %s", (_version, vite) => {
 		const { server, port } = await dev({ vite });
 		expect(server.resolvedUrls?.network).toEqual([
 			`http://${DNS_NAME}:${port}/`,
+			`http://box:${port}/`,
 		]);
 	});
 
@@ -147,6 +148,7 @@ describe.each(versions)("vite %s", (_version, vite) => {
 		await vi.waitFor(() =>
 			expect(preview.resolvedUrls?.network).toEqual([
 				`http://${DNS_NAME}:${port}/`,
+				`http://box:${port}/`,
 			]),
 		);
 	});
@@ -162,6 +164,7 @@ describe.each(versions)("vite %s", (_version, vite) => {
 		expect((await upgrade(port, true)).status).toBe(101);
 		expect(server.resolvedUrls?.network).toEqual([
 			`https://${DNS_NAME}:${port}/`,
+			`http://box:${port}/`,
 		]);
 	});
 });
@@ -246,6 +249,23 @@ describe("Vite's printed URLs", () => {
 		server.printUrls();
 		expect(network(output())).toEqual([
 			`http://${DNS_NAME}:${port}/ tailscale0`,
+			`http://box:${port}/ tailscale0`,
+		]);
+	});
+
+	test.each([
+		["redirect", ["redirects to HTTPS"]],
+		["serve", ["tailscale0"]],
+		["refuse", []],
+	] as const)("with http: %s label the short name %j", async (http, labels) => {
+		const { server, port, output } = await dev({
+			source: fakeSource(up, async () => credentials),
+			options: { https: { http } },
+		});
+		server.printUrls();
+		expect(network(output())).toEqual([
+			`https://${DNS_NAME}:${port}/ tailscale0`,
+			...labels.map((label) => `http://box:${port}/ ${label}`),
 		]);
 	});
 
@@ -256,6 +276,7 @@ describe("Vite's printed URLs", () => {
 		server.printUrls();
 		expect(network(output())).toEqual([
 			expect.stringContaining(`http://${DNS_NAME}:${port}/`),
+			expect.stringContaining(`http://box:${port}/`),
 		]);
 	});
 });

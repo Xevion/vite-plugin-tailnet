@@ -20,28 +20,45 @@ function tailnetUrl(
 	return url.href;
 }
 
-/** Lists the tailnet URL, in place of the bare address when Vite lists that already. */
-function addUrl(server: AnyServer, reach: Reach): string {
-	const url = tailnetUrl(server, reach, reach.host);
-	const urls = server.resolvedUrls;
-	if (!urls || urls.network.includes(url)) return url;
-
-	const bare = reach.addresses.map((address) =>
-		tailnetUrl(server, reach, urlHost(address)),
-	);
-	const listed = urls.network.findIndex((entry) => bare.includes(entry));
-	if (listed === -1) {
-		urls.network.push(url);
-		urls.networkInterfaceNames?.push(reach.interfaceName);
-	} else {
-		urls.network[listed] = url;
+/** Lists the tailnet's URLs, in place of the bare address when Vite lists that already. */
+function addUrls(server: AnyServer, reach: Reach): string[] {
+	const { short, interfaceName } = reach;
+	const entries = [
+		{ url: tailnetUrl(server, reach, reach.host), label: interfaceName },
+	];
+	if (short) {
+		entries.push({
+			url: tailnetUrl(server, { ...reach, protocol: "http:" }, short.host),
+			label: short.redirects ? "redirects to HTTPS" : interfaceName,
+		});
 	}
-	return url;
+
+	const urls = server.resolvedUrls;
+	if (urls) {
+		const bare = reach.addresses.map((address) =>
+			tailnetUrl(server, reach, urlHost(address)),
+		);
+		const fresh = entries.filter(({ url }) => !urls.network.includes(url));
+		const listed = urls.network.findIndex((entry) => bare.includes(entry));
+		const [at, replaced] =
+			listed === -1 ? [urls.network.length, 0] : [listed, 1];
+		// Vite prints the labels by position, so both lists change together.
+		if (fresh.length > 0) {
+			urls.network.splice(at, replaced, ...fresh.map(({ url }) => url));
+			urls.networkInterfaceNames?.splice(
+				at,
+				replaced,
+				...fresh.map(({ label }) => label),
+			);
+		}
+	}
+	return entries.map(({ url }) => url);
 }
 
 function announce(server: AnyServer, logger: Logger): (reach: Reach) => void {
 	return (reach) => {
-		logger.info(`[${NAME}] Tailscale is up: ${addUrl(server, reach)}`);
+		const urls = addUrls(server, reach).join(" or ");
+		logger.info(`[${NAME}] Tailscale is up: ${urls}`);
 	};
 }
 
@@ -84,7 +101,7 @@ export function createPlugin(options: TailnetOptions, source: Source): Plugin {
 			server.listen = async (...args) => {
 				const listening = await listen(...args);
 				const reach = await access.open();
-				if (reach) addUrl(server, reach);
+				if (reach) addUrls(server, reach);
 				access.watch(announce(server, config.logger));
 				return listening;
 			};
@@ -108,7 +125,7 @@ export function createPlugin(options: TailnetOptions, source: Source): Plugin {
 			const printUrls = server.printUrls;
 			server.printUrls = () => {
 				void opened.then((reach) => {
-					if (reach) addUrl(server, reach);
+					if (reach) addUrls(server, reach);
 					printUrls();
 				});
 			};

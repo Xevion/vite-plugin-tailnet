@@ -17,10 +17,11 @@ export default defineConfig({
 
 ```
 ➜  Local:   http://localhost:5173/
-➜  Network: http://laptop.yak-bebop.ts.net:5173/
+➜  Network: http://laptop.yak-bebop.ts.net:5173/  tailscale0
+➜  Network: http://laptop:5173/                   tailscale0
 ```
 
-The short name (`http://laptop:5173`) and the Tailscale IPs work too, and so does hot reload.
+The Tailscale IPs work too, and so does hot reload.
 
 ## How it works
 
@@ -51,7 +52,7 @@ Browsers turn off WebGPU, service workers, clipboard access and more on plain `h
 tailnet({ https: true })
 ```
 
-This uses the machine's own Tailscale certificate, so there is nothing to trust or install. Localhost stays on HTTP. It needs two things set up once:
+This uses the machine's own Tailscale certificate, so there is nothing to trust or install. Localhost stays on HTTP. The certificate covers only the full name, so `http://laptop:5173` redirects there. It needs two things set up once:
 
 - HTTPS certificates [enabled for your tailnet](https://tailscale.com/docs/how-to/set-up-https-certificates). This publishes the machine's name in public certificate logs.
 - On Linux, permission to request certificates: `sudo tailscale set --operator=$USER`
