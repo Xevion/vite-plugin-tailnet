@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { connect as tlsConnect } from "node:tls";
 import type { Credentials } from "../src/options.ts";
 import type { Source, Tailnet } from "../src/tailscale.ts";
 
@@ -38,6 +40,7 @@ export function fakeSource(
 		interfaceName: () => "tailscale0",
 		certificate,
 		pollMs: 20,
+		renewMs: 60_000,
 	};
 }
 
@@ -48,7 +51,7 @@ export function makeRoot(): string {
 	return root;
 }
 
-export function selfSigned(): Credentials {
+export function selfSigned(name = DNS_NAME): Credentials {
 	const dir = mkdtempSync(join(tmpdir(), "vite-plugin-tailnet-cert-"));
 	const key = join(dir, "key.pem");
 	const cert = join(dir, "cert.pem");
@@ -56,7 +59,7 @@ export function selfSigned(): Credentials {
 		"openssl",
 		// biome-ignore format: one flag and its value per pair
 		["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-			"-subj", `/CN=${DNS_NAME}`, "-days", "2", "-keyout", key, "-out", cert],
+			"-subj", `/CN=${name}`, "-days", "2", "-keyout", key, "-out", cert],
 		{ stdio: "ignore" },
 	);
 	const credentials = {
@@ -144,4 +147,17 @@ export function upgrade(port: number, tls = false): Promise<Answer> {
 			"sec-websocket-protocol": "vite-hmr",
 		},
 	});
+}
+
+/** The name on the certificate a TLS client is shown. */
+export async function servedName(port: number): Promise<string> {
+	const socket = tlsConnect({
+		port,
+		host: TAILNET_IP,
+		rejectUnauthorized: false,
+	});
+	await once(socket, "secureConnect");
+	const { CN } = socket.getPeerCertificate().subject;
+	socket.destroy();
+	return String(CN);
 }

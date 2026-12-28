@@ -1,5 +1,6 @@
 import type { Logger, Plugin, PreviewServer, ViteDevServer } from "vite";
-import { createAccess, NAME, type Reach, urlHost } from "./access.ts";
+import { createAccess, type Reach } from "./access.ts";
+import { NAME, toError, urlHost } from "./mode.ts";
 import type { TailnetOptions } from "./options.ts";
 import type { Target } from "./relay.ts";
 import { allowedHosts, type Source, type Tailnet } from "./tailscale.ts";
@@ -21,12 +22,17 @@ function tailnetUrl(
 }
 
 /** Lists the tailnet's URLs, in place of the bare address when Vite lists that already. */
-function addUrls(server: AnyServer, reach: Reach): string[] {
+function addUrls(
+	server: AnyServer,
+	reach: Reach,
+	allowed: string[] | true | undefined,
+): string[] {
 	const { short, interfaceName } = reach;
 	const entries = [
 		{ url: tailnetUrl(server, reach, reach.host), label: interfaceName },
 	];
-	if (short) {
+	// The name can differ from the one known when Vite fixed its list.
+	if (short && (allowed === true || allowed?.includes(short.host))) {
 		entries.push({
 			url: tailnetUrl(server, { ...reach, protocol: "http:" }, short.host),
 			label: short.redirects ? "redirects to HTTPS" : interfaceName,
@@ -55,15 +61,11 @@ function addUrls(server: AnyServer, reach: Reach): string[] {
 	return entries.map(({ url }) => url);
 }
 
-function announce(server: AnyServer, logger: Logger): (reach: Reach) => void {
-	return (reach) => {
-		const urls = addUrls(server, reach).join(" or ");
-		logger.info(`[${NAME}] Tailscale is up: ${urls}`);
-	};
+function announcement(urls: string[]): string {
+	return `[${NAME}] Now on your tailnet: ${urls.join(" or ")}`;
 }
 
 export function createPlugin(options: TailnetOptions, source: Source): Plugin {
-	const enabled = options.enabled ?? true;
 	let tailnet: Tailnet;
 
 	const accessTo = (target: Target, targetIsTls: boolean, logger: Logger) =>
@@ -71,7 +73,8 @@ export function createPlugin(options: TailnetOptions, source: Source): Plugin {
 
 	return {
 		name: NAME,
-		apply: (_config, env) => enabled && env.command === "serve",
+		apply: (_config, env) =>
+			options.enabled !== false && env.command === "serve",
 
 		async config(config) {
 			tailnet = await source.find();
@@ -89,11 +92,8 @@ export function createPlugin(options: TailnetOptions, source: Source): Plugin {
 		async configureServer(server) {
 			const { httpServer, config } = server;
 			if (!httpServer) return;
-			const access = accessTo(
-				httpServer,
-				Boolean(config.server.https),
-				config.logger,
-			);
+			const { logger, server: settings } = config;
+			const access = accessTo(httpServer, Boolean(settings.https), logger);
 			await access.prepare();
 
 			// Wrapped so the tailnet URL is in place before Vite prints its URLs.
@@ -101,33 +101,42 @@ export function createPlugin(options: TailnetOptions, source: Source): Plugin {
 			server.listen = async (...args) => {
 				const listening = await listen(...args);
 				const reach = await access.open();
-				if (reach) addUrls(server, reach);
-				access.watch(announce(server, config.logger));
+				if (reach) addUrls(server, reach, settings.allowedHosts);
+				access.watch((late) => {
+					const urls = addUrls(server, late, settings.allowedHosts);
+					logger.info(announcement(urls));
+				});
 				return listening;
 			};
 		},
 
 		async configurePreviewServer(server) {
 			const { httpServer, config } = server;
-			const access = accessTo(
-				httpServer,
-				Boolean(config.preview.https),
-				config.logger,
-			);
+			const { logger, preview: settings } = config;
+			const access = accessTo(httpServer, Boolean(settings.https), logger);
 			await access.prepare();
 
-			// Preview has no listen to wrap, so its URLs wait for the tailnet's.
-			let opened: Promise<Reach | undefined> = Promise.resolve(undefined);
+			// Preview has no listen to wrap, so URLs asked for too early wait their turn.
+			let opening: Promise<void> | undefined;
 			httpServer.once("listening", () => {
-				opened = access.open();
-				access.watch(announce(server, config.logger));
+				opening = access
+					.open()
+					.then((reach) => {
+						if (reach) addUrls(server, reach, settings.allowedHosts);
+					})
+					.catch((error) => logger.error(toError(error).message))
+					.finally(() => {
+						opening = undefined;
+						access.watch((late) => {
+							const urls = addUrls(server, late, settings.allowedHosts);
+							logger.info(announcement(urls));
+						});
+					});
 			});
 			const printUrls = server.printUrls;
 			server.printUrls = () => {
-				void opened.then((reach) => {
-					if (reach) addUrls(server, reach);
-					printUrls();
-				});
+				if (opening) void opening.then(printUrls);
+				else printUrls();
 			};
 		},
 	};

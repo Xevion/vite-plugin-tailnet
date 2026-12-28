@@ -1,5 +1,7 @@
+import { once } from "node:events";
 import { rmSync } from "node:fs";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, connect, createServer } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import * as vite8 from "vite";
 import {
@@ -22,6 +24,7 @@ import {
 	get,
 	makeRoot,
 	selfSigned,
+	servedName,
 	TAILNET_IP,
 	up,
 	upgrade,
@@ -304,6 +307,7 @@ describe("plain HTTP on the HTTPS port", () => {
 	test("can be refused", async () => {
 		const { port } = await secure("refuse");
 		await expect(get(port)).rejects.toThrow();
+		expect((await get(port, { tls: true })).status).toBe(200);
 	});
 });
 
@@ -345,23 +349,129 @@ describe("without a certificate", () => {
 
 describe("when Vite speaks TLS itself", () => {
 	const source = () => fakeSource(up, async () => credentials);
-	const server = () => ({ https: credentials });
+	let own: Credentials;
+	beforeAll(() => {
+		own = selfSigned("vite.example");
+	});
 
 	test("its own HTTPS reaches the tailnet", async () => {
-		const { port } = await dev({ source: source(), server: server() });
+		const { port } = await dev({ source: source(), server: { https: own } });
+		expect(await servedName(port)).toBe("vite.example");
 		expect((await get(port, { tls: true })).status).toBe(200);
 	});
 
 	test("the tailnet's certificate goes in front of it", async () => {
 		const options = { https: true };
-		const { port } = await dev({ source: source(), options, server: server() });
+		const server = { https: own };
+		const { port } = await dev({ source: source(), options, server });
+		expect(await servedName(port)).toBe(DNS_NAME);
 		expect((await get(port, { tls: true })).status).toBe(200);
 		expect((await upgrade(port, true)).status).toBe(101);
 	});
 
-	test("plain HTTP can still be served", async () => {
+	test("plain HTTP is redirected even when it was to be served", async () => {
 		const options = { https: { http: "serve" } } as const;
-		const { port } = await dev({ source: source(), options, server: server() });
-		expect((await get(port)).status).toBe(200);
+		const server = { https: own };
+		const { port } = await dev({ source: source(), options, server });
+		expect((await get(port, { host: "evil.example" })).status).toBe(307);
 	});
+});
+
+describe("connections on the HTTPS port", () => {
+	const secure = () =>
+		dev({
+			source: fakeSource(up, async () => credentials),
+			options: { https: true },
+		});
+
+	test("other hosts are blocked", async () => {
+		const { port } = await secure();
+		const answer = await get(port, { tls: true, host: "evil.example" });
+		expect(answer.status).toBe(403);
+	});
+
+	test("one that leaves without a word is closed", async () => {
+		const { port } = await secure();
+		const socket = connect({ port, host: TAILNET_IP, allowHalfOpen: true });
+		await once(socket, "connect");
+		socket.end();
+		socket.resume();
+		await once(socket, "close");
+	});
+
+	test("an idle one is closed with the server", async () => {
+		const { server, port } = await secure();
+		const socket = connect(port, TAILNET_IP);
+		await once(socket, "connect");
+		const closed = once(
+			socket.on("error", () => {}),
+			"close",
+		);
+		await server.close();
+		await closed;
+	});
+});
+
+describe("looking for Tailscale", () => {
+	const settledCalls = async (setup: Parameters<typeof dev>[0]) => {
+		const source = fakeSource(down);
+		const find = vi.spyOn(source, "find");
+		const certificate = vi.spyOn(source, "certificate");
+		const { output } = await dev({ ...setup, source });
+		source.tailnet = up;
+		await vi.waitFor(() => expect(certificate).toHaveBeenCalled());
+		const calls = find.mock.calls.length;
+		await sleep(source.pollMs * 5);
+		return { extra: find.mock.calls.length - calls, certificate, output };
+	};
+
+	test.each(["local", "fail"] as const)(
+		"stops once onError: %s has decided",
+		async (onError) => {
+			const options = { https: { onError } };
+			const { extra, certificate } = await settledCalls({ options });
+			expect(extra).toBe(0);
+			expect(certificate).toHaveBeenCalledOnce();
+		},
+	);
+
+	test("takes a busy address once it is free, after one warning", async () => {
+		const other = await freePort();
+		const blocker = createServer().listen(other, TAILNET_IP);
+		await once(blocker, "listening");
+		const { output } = await dev({ options: { port: other } });
+		await sleep(100);
+		expect(output().match(/is taken on/g)).toHaveLength(1);
+		blocker.close();
+		await vi.waitFor(async () => expect((await get(other)).status).toBe(200));
+	});
+});
+
+test("a certificate is renewed while the server runs", async () => {
+	const names = ["first.example", "second.example"];
+	const source = fakeSource(up, async () => selfSigned(names.shift() ?? "x"));
+	source.renewMs = 50;
+	const { port } = await dev({ source, options: { https: true } });
+	expect(await servedName(port)).toBe("first.example");
+	await vi.waitFor(async () =>
+		expect(await servedName(port)).not.toBe("first.example"),
+	);
+});
+
+test("a handler's certificate that does not load stops the server", async () => {
+	const onError = () => ({ cert: "nonsense", key: "nonsense" });
+	await expect(dev({ options: { https: { onError } } })).rejects.toThrow(
+		"The certificate from https.onError does not load",
+	);
+});
+
+test("a short name Vite would block is not listed", async () => {
+	const source = fakeSource({ ...down, dnsName: undefined, machine: "old" });
+	const { server, port } = await dev({ source });
+	source.tailnet = up;
+	await vi.waitFor(() =>
+		expect(server.resolvedUrls?.network).toEqual([
+			`http://${DNS_NAME}:${port}/`,
+		]),
+	);
 });

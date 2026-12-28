@@ -36,11 +36,19 @@ export async function relay(
 	port: number,
 	handler: Handler,
 ): Promise<void> {
+	const sockets = new Set<Socket>();
 	const listener: Server = createServer(
 		{ allowHalfOpen: true, noDelay: true },
-		handler,
+		(socket) => {
+			sockets.add(socket);
+			socket.once("close", () => sockets.delete(socket));
+			handler(socket);
+		},
 	);
-	target.once("close", () => listener.close());
+	target.once("close", () => {
+		listener.close();
+		for (const socket of sockets) socket.destroy();
+	});
 	listener.listen(port, address);
 	await once(listener, "listening");
 	if (!target.listening) listener.close();
@@ -53,8 +61,12 @@ function deliverTo(target: Target, targetIsTls: boolean): Handler {
 	// A TLS server expects a handshake on its sockets, so it is given requests instead.
 	const front = createHttpServer((...args) => target.emit("request", ...args));
 	front.on("upgrade", (...args) => target.emit("upgrade", ...args));
-	target.once("close", () => front.closeAllConnections());
 	return (socket) => front.emit("connection", socket);
+}
+
+export interface TlsFront {
+	handle: Handler;
+	renew(credentials: Credentials): void;
 }
 
 /** Ends TLS in front of `target`, and answers plain HTTP on the same port as `http` says. */
@@ -68,7 +80,7 @@ export function terminateTls(
 		/** Whether `target` speaks TLS itself. */
 		targetIsTls: boolean;
 	},
-): Handler {
+): TlsFront {
 	const deliver = deliverTo(target, options.targetIsTls);
 	const tls = createTlsServer(
 		{ ...options.credentials, ALPNProtocols: ["http/1.1"] },
@@ -85,17 +97,21 @@ export function terminateTls(
 		refuse: (socket) => socket.destroy(),
 	};
 
-	return (socket) => {
-		const ignore = () => socket.destroy();
-		socket.once("error", ignore);
+	function handle(socket: Socket): void {
+		const drop = () => socket.destroy();
+		socket.once("error", drop);
+		socket.once("end", drop);
 		socket.once("data", (first: Buffer) => {
 			socket.pause();
-			socket.off("error", ignore);
+			socket.off("error", drop);
+			socket.off("end", drop);
 			socket.unshift(first);
 			if (first[0] === TLS_HANDSHAKE) tls.emit("connection", socket);
 			else plain[options.http](socket);
 			// Taken up after the new owner has attached its listeners.
 			process.nextTick(() => socket.resume());
 		});
-	};
+	}
+
+	return { handle, renew: (credentials) => tls.setSecureContext(credentials) };
 }

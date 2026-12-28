@@ -1,6 +1,7 @@
-import { isIPv6 } from "node:net";
+import type { AddressInfo } from "node:net";
 import type { Logger } from "vite";
-import type { Credentials, HttpsOptions, TailnetOptions } from "./options.ts";
+import { chooseMode, displayHost, type Mode, NAME, toError } from "./mode.ts";
+import type { TailnetOptions } from "./options.ts";
 import {
 	covers,
 	type Handler,
@@ -9,14 +10,6 @@ import {
 	terminateTls,
 } from "./relay.ts";
 import type { Source, Tailnet } from "./tailscale.ts";
-
-export const NAME = "vite-plugin-tailnet";
-
-/** How the tailnet is served. */
-type Mode =
-	| { kind: "http" }
-	| { kind: "https"; host: string; credentials: Credentials }
-	| { kind: "local" };
 
 /** Where the server can be reached over the tailnet. */
 export interface Reach {
@@ -34,54 +27,8 @@ export interface Access {
 	prepare(): Promise<void>;
 	/** Listens on the tailnet's addresses. Call once the server itself listens. */
 	open(): Promise<Reach | undefined>;
-	/** Waits for Tailscale to come up later, and reports each new way in. */
+	/** Keeps looking for addresses to open, and reports each new way in. */
 	watch(onReach: (reach: Reach) => void): void;
-}
-
-function httpsOptions({ https }: TailnetOptions): HttpsOptions | undefined {
-	if (!https) return undefined;
-	return https === true ? {} : https;
-}
-
-export function urlHost(address: string): string {
-	return isIPv6(address) ? `[${address}]` : address;
-}
-
-function displayHost({ dnsName, magicDns, addresses }: Tailnet): string {
-	if (magicDns && dnsName) return dnsName;
-	return urlHost(addresses[0] ?? "");
-}
-
-async function chooseMode(
-	options: HttpsOptions | undefined,
-	tailnet: Tailnet,
-	source: Source,
-	logger: Logger,
-): Promise<Mode> {
-	if (!options) return { kind: "http" };
-	const { onError = "http" } = options;
-	const { dnsName } = tailnet;
-	try {
-		if (!dnsName) throw new Error("this machine's MagicDNS name is unknown");
-		const credentials = await source.certificate(dnsName);
-		return { kind: "https", host: dnsName, credentials };
-	} catch (cause) {
-		const error = cause instanceof Error ? cause : new Error(String(cause));
-		const decision =
-			typeof onError === "function" ? await onError(error) : onError;
-		if (typeof decision === "object") {
-			const host = dnsName ?? displayHost(tailnet);
-			return { kind: "https", host, credentials: decision };
-		}
-		const message = `[${NAME}] No HTTPS certificate: ${error.message}`;
-		if (decision === "fail") throw new Error(message, { cause: error });
-		const outcome =
-			decision === "http"
-				? "Serving the tailnet over HTTP instead."
-				: "Staying on this machine only.";
-		logger.warn(`${message}\n${outcome}`);
-		return { kind: decision };
-	}
 }
 
 export function createAccess(context: {
@@ -93,15 +40,25 @@ export function createAccess(context: {
 	logger: Logger;
 }): Access {
 	const { target, targetIsTls, options, source, logger } = context;
-	const https = httpsOptions(options);
-	/** Addresses already served, already covered, or refused once. */
+	const https = options.https === true ? {} : options.https || undefined;
+	/** What plain HTTP gets. Vite's own HTTPS skips the host check, so it is never served there. */
+	const plain =
+		targetIsTls && https?.http === "serve"
+			? "redirect"
+			: (https?.http ?? "redirect");
+	/** Addresses with nothing left to do. */
 	const settled = new Set<string>();
+	/** Addresses already warned about, which are still tried again. */
+	const refused = new Set<string>();
 	let { tailnet } = context;
 	let mode: Mode | undefined;
+	let handler: Handler | undefined;
 
 	async function prepare(): Promise<void> {
 		if (mode || tailnet.addresses.length === 0) return;
-		mode = await chooseMode(https, tailnet, source, logger);
+		mode = https
+			? await chooseMode(https, tailnet, source, logger)
+			: { kind: "http" };
 	}
 
 	function shortName(): Reach["short"] {
@@ -110,7 +67,6 @@ export function createAccess(context: {
 		if (mode?.kind !== "https") {
 			return targetIsTls ? undefined : { host, redirects: false };
 		}
-		const plain = https?.http ?? "redirect";
 		if (plain === "refuse") return undefined;
 		return { host, redirects: plain === "redirect" };
 	}
@@ -131,71 +87,137 @@ export function createAccess(context: {
 		};
 	}
 
-	function handler(port: number): Handler {
+	function createHandler(port: number): Handler {
 		if (mode?.kind !== "https") {
 			return (socket) => target.emit("connection", socket);
 		}
-		return terminateTls(target, {
-			credentials: mode.credentials,
-			authority: `${mode.host}:${port}`,
-			http: https?.http ?? "redirect",
+		const { host, credentials, renewable } = mode;
+		const front = terminateTls(target, {
+			credentials,
+			authority: `${host}:${port}`,
+			http: plain,
 			targetIsTls,
 		});
+		if (renewable) {
+			const timer = setInterval(async () => {
+				try {
+					front.renew(await source.certificate(host));
+				} catch (error) {
+					logger.warn(
+						`[${NAME}] Could not renew the certificate: ${toError(error).message}`,
+					);
+				}
+			}, source.renewMs);
+			timer.unref();
+			target.once("close", () => clearInterval(timer));
+		}
+		return front.handle;
+	}
+
+	function refuse(address: string, port: number, error: Error): void {
+		if (refused.has(address)) return;
+		refused.add(address);
+		const taken = (error as NodeJS.ErrnoException).code === "EADDRINUSE";
+		logger.warn(
+			taken
+				? `[${NAME}] Port ${port} is taken on ${address}, so the tailnet cannot reach this server there. Free it, or set the plugin's \`port\`.`
+				: `[${NAME}] ${error.message}`,
+		);
 	}
 
 	/** Listens on each address, and says whether any took. */
 	async function listenOn(addresses: string[], port: number): Promise<boolean> {
-		const handle = handler(port);
-		const results = await Promise.allSettled(
-			addresses.map((address) => relay(target, address, port, handle)),
+		if (addresses.length === 0) return false;
+		handler ??= createHandler(port);
+		const handle = handler;
+		const results = await Promise.all(
+			addresses.map(async (address) => {
+				try {
+					await relay(target, address, port, handle);
+					settled.add(address);
+					return true;
+				} catch (error) {
+					refuse(address, port, toError(error));
+					return false;
+				}
+			}),
 		);
-		for (const result of results) {
-			if (result.status === "rejected") {
-				logger.warn(`[${NAME}] ${(result.reason as Error).message}`);
+		return results.includes(true);
+	}
+
+	function settle(addresses: string[]): void {
+		for (const address of addresses) settled.add(address);
+	}
+
+	/** Says which of the addresses Vite's own listener answers, where HTTPS cannot go. */
+	function takeCovered(
+		addresses: string[],
+		bound: AddressInfo,
+		port: number,
+	): string[] {
+		const covered = addresses.filter(
+			(address) => port === bound.port && covers(bound.address, address),
+		);
+		settle(covered);
+		if (covered.length > 0 && mode?.kind === "https") {
+			if (!targetIsTls) {
+				logger.warn(
+					`[${NAME}] Vite already listens on ${bound.address}, so HTTPS needs its own port. Set the plugin's \`port\`, or drop \`server.host\`.`,
+				);
 			}
+			mode = { kind: "http" };
 		}
-		return results.some((result) => result.status === "fulfilled");
+		return covered;
 	}
 
 	async function open(): Promise<Reach | undefined> {
-		await prepare();
+		const present = source.present();
+		const fresh = tailnet.addresses.filter(
+			(address) => present.includes(address) && !settled.has(address),
+		);
+		try {
+			await prepare();
+		} catch (error) {
+			settle(fresh);
+			throw error;
+		}
+		if (mode?.kind === "local") settle(fresh);
 		const bound = target.address();
 		if (!mode || mode.kind === "local") return undefined;
 		if (!bound || typeof bound === "string") return undefined;
 
 		const port = options.port ?? bound.port;
-		const isCovered = (address: string) =>
-			port === bound.port && covers(bound.address, address);
-		const fresh = tailnet.addresses.filter((address) => !settled.has(address));
-		for (const address of fresh) settled.add(address);
-
-		const covered = fresh.some(isCovered);
-		if (covered && mode.kind === "https") {
-			logger.warn(
-				`[${NAME}] Vite already listens on ${bound.address}, so HTTPS needs its own port. Set the plugin's \`port\`, or drop \`server.host\`.`,
-			);
-			mode = { kind: "http" };
-		}
-
-		const missing = fresh.filter((address) => !isCovered(address));
+		const covered = takeCovered(fresh, bound, port);
+		const missing = fresh.filter((address) => !covered.includes(address));
 		const opened = await listenOn(missing, port);
-		return opened || covered ? reach(port) : undefined;
+		return opened || covered.length > 0 ? reach(port) : undefined;
+	}
+
+	/** Whether the certificate in use is for a name this machine no longer has. */
+	function isRenamed({ dnsName, addresses }: Tailnet): boolean {
+		if (mode?.kind !== "https" || dnsName === tailnet.dnsName) return false;
+		settle(addresses);
+		logger.warn(
+			`[${NAME}] This machine is now ${dnsName}. Restart Vite to serve it there.`,
+		);
+		return true;
 	}
 
 	async function look(onReach: (reach: Reach) => void): Promise<void> {
-		if (source.present().every((address) => settled.has(address))) return;
-		tailnet = await source.find();
-		if (tailnet.addresses.length === 0) return;
+		const present = source.present();
+		if (present.every((address) => settled.has(address))) return;
+		const found = await source.find();
+		if (found.addresses.length === 0 || !target.listening) return;
 		// Anything else in the range belongs to another network.
-		for (const address of source.present()) {
-			if (!tailnet.addresses.includes(address)) settled.add(address);
-		}
-		if (!target.listening) return;
-		const found = await open();
-		if (found) onReach(found);
+		settle(present.filter((address) => !found.addresses.includes(address)));
+		if (isRenamed(found)) return;
+		tailnet = found;
+		const reached = await open();
+		if (reached) onReach(reached);
 	}
 
 	function watch(onReach: (reach: Reach) => void): void {
+		if (!target.listening) return;
 		let looking = false;
 		const timer = setInterval(async () => {
 			if (looking) return;
@@ -203,7 +225,7 @@ export function createAccess(context: {
 			try {
 				await look(onReach);
 			} catch (error) {
-				logger.error((error as Error).message);
+				logger.error(toError(error).message);
 			} finally {
 				looking = false;
 			}

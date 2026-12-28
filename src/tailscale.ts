@@ -32,6 +32,7 @@ export interface Source {
 	interfaceName(address: string): string | undefined;
 	certificate(dnsName: string): Promise<Credentials>;
 	pollMs: number;
+	renewMs: number;
 }
 
 const run = promisify(execFile);
@@ -40,6 +41,8 @@ const STATUS_TIMEOUT_MS = 2000;
 /** A first certificate waits on Let's Encrypt; later ones come from tailscaled's cache. */
 const CERTIFICATE_TIMEOUT_MS = 90_000;
 const POLL_MS = 5000;
+/** Certificates last 90 days, and a dev server can outlive one. */
+const RENEW_MS = 24 * 60 * 60 * 1000;
 
 /** The macOS app keeps its CLI in the bundle and does not always link it into PATH. */
 const CLI_PATHS =
@@ -90,11 +93,25 @@ export function allowedHosts(
 	return [dnsName.slice(dnsName.indexOf(".")), machine];
 }
 
+type Interfaces = ReturnType<typeof networkInterfaces>;
+
+function rangeAddresses(entries: Interfaces[string] = []): string[] {
+	return entries.map(({ address }) => address).filter(isTailscaleAddress);
+}
+
 function present(): string[] {
-	return Object.values(networkInterfaces())
-		.flatMap((entries) => entries ?? [])
-		.map((entry) => entry.address)
-		.filter(isTailscaleAddress);
+	return Object.values(networkInterfaces()).flatMap(rangeAddresses);
+}
+
+/**
+ * Addresses that are Tailscale's without asking it. Carriers and other VPNs use the same
+ * IPv4 range, so an interface has to carry Tailscale's own IPv6 prefix as well.
+ */
+export function certainAddresses(interfaces: Interfaces): string[] {
+	return Object.values(interfaces)
+		.map(rangeAddresses)
+		.filter((addresses) => addresses.some(isIPv6))
+		.flat();
 }
 
 function interfaceName(address: string): string | undefined {
@@ -112,7 +129,7 @@ async function find(): Promise<Tailnet> {
 		return fromStatus(JSON.parse(status) as Status, hostname());
 	} catch {
 		return {
-			addresses: present(),
+			addresses: certainAddresses(networkInterfaces()),
 			machine: hostname().toLowerCase(),
 			magicDns: false,
 		};
@@ -131,7 +148,19 @@ async function certificate(dnsName: string): Promise<Credentials> {
 		if (!found) throw new Error("tailscale cert returned no private key");
 		return { cert: pem.replace(found, ""), key: found };
 	} catch (error) {
-		const { stderr, message } = error as Error & { stderr?: string };
+		const { stderr, message, killed } = error as Error & {
+			stderr?: string;
+			killed?: boolean;
+		};
+		if (killed) {
+			const seconds = CERTIFICATE_TIMEOUT_MS / 1000;
+			throw new Error(
+				`tailscale cert did not answer within ${seconds} seconds`,
+				{
+					cause: error,
+				},
+			);
+		}
 		throw new Error(stderr?.trim() || message, { cause: error });
 	}
 }
@@ -142,4 +171,5 @@ export const tailscale: Source = {
 	interfaceName,
 	certificate,
 	pollMs: POLL_MS,
+	renewMs: RENEW_MS,
 };
